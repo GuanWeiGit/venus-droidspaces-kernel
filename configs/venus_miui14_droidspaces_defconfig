@@ -7025,3 +7025,7 @@ CONFIG_NETFILTER_XT_SET=y
 # Keep KernelSU disabled (Magisk is the root solution on this device)
 # CONFIG_KSU is not set
 # CONFIG_KSU_SUSFS is not set
+
+# Required to link: newer 5.4 backports let BPF_SYSCALL select NET_SOCK_MSG (skmsg.o/tcp_bpf.o),
+# whose sock_map_*/strp_* providers are only built with BPF_STREAM_PARSER=y
+CONFIG_BPF_STREAM_PARSER=y
