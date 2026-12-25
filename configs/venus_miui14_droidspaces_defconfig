@@ -7021,3 +7021,7 @@ CONFIG_IP_SET_HASH_IP=y
 CONFIG_IP_SET_HASH_NET=y
 CONFIG_NETFILTER_XT_SET=y
 
+
+# Keep KernelSU disabled (Magisk is the root solution on this device)
+# CONFIG_KSU is not set
+# CONFIG_KSU_SUSFS is not set
