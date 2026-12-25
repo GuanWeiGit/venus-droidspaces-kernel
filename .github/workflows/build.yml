@@ -1,0 +1,171 @@
+name: Build venus Droidspaces kernel (AnyKernel3)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+  workflow_dispatch:
+    inputs:
+      kernel_sha:
+        description: 'Kernel source commit to build (empty = pinned default)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  KERNEL_REPO: C-L-Org/android_kernel_xiaomi_sm8350_miyume
+  # Pinned kernel source commit (5.4.302, venus_defconfig, proven AnyKernel3 base on venus)
+  KERNEL_SHA: c1957e488b3353d9b7d56d89f44148ae9ae6bd39
+  # Same toolchain as the working venus-kernel-finasu CI (ZyCromerZ Clang 14.0.6)
+  CLANG_URL: https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20261022-release/Clang-14.0.6-20261022.tar.gz
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout CI repo
+        uses: actions/checkout@v4
+        with:
+          path: ci
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost \
+            "$AGENT_TOOLSDIRECTORY" /usr/local/lib/R /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Clone kernel source (pinned commit)
+        run: |
+          SHA="${{ inputs.kernel_sha || env.KERNEL_SHA }}"
+          echo "building $KERNEL_REPO @ $SHA"
+          git init kernel
+          git -C kernel remote add origin "https://github.com/${KERNEL_REPO}.git"
+          git -C kernel fetch --depth 1 origin "$SHA"
+          git -C kernel checkout FETCH_HEAD
+          echo "kernel HEAD: $(git -C kernel rev-parse HEAD)"
+          echo "KERNEL_HEAD=$(git -C kernel rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Apply Droidspaces patches (kABI 001/002 + defconfig 003)
+        run: |
+          cd kernel
+          for p in ../ci/patches/*.patch; do
+            echo "== applying $(basename "$p")"
+            git apply --check -p1 "$p" || { echo "::error::git apply --check failed: $p"; exit 1; }
+            git apply -p1 "$p"
+          done
+          git --no-pager diff --stat
+          git diff > ../kernel-changes.diff
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential flex bison libssl-dev libelf-dev bc zip unzip \
+            python3 cpio rsync device-tree-compiler git curl wget xz-utils liblz4-dev zlib1g-dev \
+            libncurses-dev libxml2-dev
+          ldconfig -p | grep libxml2 || true
+
+      - name: Download Clang 14.0.6 (ZyCromerZ)
+        run: |
+          mkdir -p "$HOME/toolchain" && cd "$HOME/toolchain"
+          curl -sSL --retry 5 --retry-delay 5 -o clang.tar.gz "$CLANG_URL"
+          tar -xzf clang.tar.gz && rm -f clang.tar.gz
+          CLANG_BIN=$(find "$HOME/toolchain" -maxdepth 4 -name clang \( -type f -o -type l \) | head -1)
+          [ -n "$CLANG_BIN" ] || { echo "::error::clang binary not found in tarball"; find "$HOME/toolchain" -maxdepth 3 | head -30; exit 1; }
+          TCDIR=$(dirname "$CLANG_BIN")
+          echo "TCBIN=$TCDIR" >> "$GITHUB_ENV"
+          "$TCDIR/clang" --version
+
+      - name: Configure and run config gate
+        run: |
+          cd kernel
+          export PATH="$TCBIN:$PATH" ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1
+          make -j"$(nproc)" O=out venus_defconfig
+          make -j"$(nproc)" O=out olddefconfig
+
+          echo "=== Droidspaces / kABI config state ==="
+          grep -E "^CONFIG_(SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|USER_NS|UTS_NS|NET_NS|DEVTMPFS|NETFILTER_XT_MATCH_ADDRTYPE|IP6_NF_NAT|IP6_NF_TARGET_MASQUERADE|MACVLAN|NETFILTER_XT_TARGET_LOG|NETFILTER_XT_MATCH_RECENT|IP_SET|IP_SET_HASH_IP|IP_SET_HASH_NET|NETFILTER_XT_SET|TMPFS_POSIX_ACL|TMPFS_XATTR|CFS_BANDWIDTH|CGROUP_PIDS|CGROUP_DEVICE|KSU|KSU_SUSFS|MODVERSIONS|MODULE_UNLOAD|PREEMPT|SMP|LOCALVERSION)=" out/.config || true
+
+          fail=0
+          for sym in SYSVIPC POSIX_MQUEUE IPC_NS PID_NS USER_NS UTS_NS NET_NS DEVTMPFS \
+                     NETFILTER_XT_MATCH_ADDRTYPE IP6_NF_NAT IP6_NF_TARGET_MASQUERADE MACVLAN \
+                     NETFILTER_XT_TARGET_LOG NETFILTER_XT_MATCH_RECENT IP_SET IP_SET_HASH_IP \
+                     IP_SET_HASH_NET NETFILTER_XT_SET TMPFS_POSIX_ACL TMPFS_XATTR \
+                     MODVERSIONS MODULE_UNLOAD PREEMPT SMP; do
+            grep -qx "CONFIG_${sym}=y" out/.config || { echo "::error::CONFIG_${sym} is not =y"; fail=1; }
+          done
+          for sym in CFS_BANDWIDTH CGROUP_PIDS CGROUP_DEVICE KSU KSU_SUSFS; do
+            if grep -qx "CONFIG_${sym}=y" out/.config; then echo "::error::CONFIG_${sym} must stay disabled (kABI break / Magisk conflict)"; fail=1; fi
+          done
+          [ "$fail" -eq 0 ] || exit 1
+          echo "config gate: PASS"
+          cp out/.config ../out.config
+          diff -u arch/arm64/configs/venus_defconfig out/.config > ../config-resolved.diff || true
+
+      - name: Build kernel (modules + Image + Image.gz + dtbs)
+        run: |
+          cd kernel
+          export PATH="$TCBIN:$PATH" ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1
+          export CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy \
+                 OBJDUMP=llvm-objdump STRIP=llvm-strip READELF=llvm-readelf
+          make -j"$(nproc)" O=out modules
+          make -j"$(nproc)" O=out Image Image.gz dtbs
+          ls -la out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz out/Module.symvers out/System.map
+          strings out/arch/arm64/boot/Image | grep -m2 "Linux version" || true
+
+      - name: CRC gate (stock vendor modules vs new kernel)
+        run: |
+          cd kernel
+          python3 ../ci/scripts/crcgate.py ../ci/tools/vendor_versions.json out/Module.symvers ../crcgate-report.txt
+
+      - name: Package AnyKernel3
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cd ak3
+          rm -rf .git .github patch README.md
+          mkdir -p patch
+          cp ../kernel/out/arch/arm64/boot/Image .
+          sed -i "s/^kernel.string=.*/kernel.string=venus Droidspaces (5.4.302, ${KERNEL_HEAD})/" anykernel.sh
+          sed -i "s/^device.name1=.*/device.name1=venus/" anykernel.sh
+          sed -i "s/^device.name2=.*/device.name2=/" anykernel.sh
+          sed -i "s/^device.name3=.*/device.name3=/" anykernel.sh
+          sed -i "s/^device.name4=.*/device.name4=/" anykernel.sh
+          sed -i "s/^device.name5=.*/device.name5=/" anykernel.sh
+          sed -i "s#^BLOCK=.*#BLOCK=/dev/block/bootdevice/by-name/boot;#" anykernel.sh
+          sed -i "s/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=1;/" anykernel.sh
+          sed -i '/^backup_file /d;/^replace_string /d;/^insert_line /d;/^append_file /d;/^patch_fstab /d' anykernel.sh
+          chmod +x anykernel.sh
+          echo "--- anykernel.sh ---"
+          cat anykernel.sh
+          mkdir -p ../dist
+          NAME="venus-Droidspaces-$(date +%Y%m%d)-run${GITHUB_RUN_NUMBER}"
+          zip -r9 "../dist/${NAME}.zip" . -x "*.git*" > /dev/null
+          echo "AK3_NAME=${NAME}" >> "$GITHUB_ENV"
+          ls -lh "../dist/${NAME}.zip"
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p dist
+          cp -v kernel/out/arch/arm64/boot/Image dist/Image 2>/dev/null || true
+          cp -v kernel/out/arch/arm64/boot/Image.gz dist/Image.gz 2>/dev/null || true
+          cp -v kernel/out/arch/arm64/boot/dtbo.img dist/dtbo.img 2>/dev/null || true
+          cp -v kernel/out/.config dist/kernel.config 2>/dev/null || true
+          cp -v kernel/out/Module.symvers dist/Module.symvers 2>/dev/null || true
+          cp -v kernel/out/System.map dist/System.map 2>/dev/null || true
+          cp -v crcgate-report.txt kernel-changes.diff config-resolved.diff dist/ 2>/dev/null || true
+          (cd dist && sha256sum * > SHA256SUMS.txt 2>/dev/null || true)
+          ls -la dist
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: venus-droidspaces-kernel
+          path: dist/*
+          if-no-files-found: warn
+          retention-days: 30
