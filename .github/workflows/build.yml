@@ -77,7 +77,22 @@ jobs:
           sudo apt-get install -y -qq build-essential flex bison libssl-dev libelf-dev bc zip unzip \
             python3 cpio rsync device-tree-compiler git curl wget xz-utils liblz4-dev zlib1g-dev \
             libncurses-dev libxml2-dev
-          ldconfig -p | grep libxml2 || true
+          # ZyCromerZ clang's ld.lld is linked against the old libxml2.so.2 soname; Ubuntu 24.04
+          # runners ship libxml2.so.16 only, so provide a compatibility symlink.
+          if ! ldconfig -p | grep -q "libxml2.so.2"; then
+            for pkg in libxml2 libxml2-2 libxml2-16 libxml2t64; do
+              sudo apt-get install -y -qq "$pkg" 2>/dev/null && break || true
+            done
+            sudo ldconfig || true
+          fi
+          if ! ldconfig -p | grep -q "libxml2.so.2"; then
+            LIB=$(ldconfig -p | grep -E "libxml2\.so" | awk '{print $NF}' | head -1)
+            echo "libxml2 fallback symlink: $LIB -> libxml2.so.2"
+            [ -n "$LIB" ] || { echo "::error::libxml2 not available"; exit 1; }
+            sudo ln -sf "$(readlink -f "$LIB")" /usr/lib/x86_64-linux-gnu/libxml2.so.2
+            sudo ldconfig || true
+          fi
+          ldconfig -p | grep libxml2
 
       - name: Download Clang 14.0.6 (ZyCromerZ)
         run: |
@@ -89,6 +104,7 @@ jobs:
           TCDIR=$(dirname "$CLANG_BIN")
           echo "TCBIN=$TCDIR" >> "$GITHUB_ENV"
           "$TCDIR/clang" --version
+          "$TCDIR/ld.lld" --version || { echo "::error::ld.lld cannot run (libxml2?)"; ldd "$TCDIR/ld.lld" || true; exit 1; }
 
       - name: Configure and run config gate
         run: |
