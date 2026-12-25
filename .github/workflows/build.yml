@@ -17,10 +17,13 @@ permissions:
 
 env:
   KERNEL_REPO: C-L-Org/android_kernel_xiaomi_sm8350_miyume
-  # Pinned kernel source commit (5.4.302, venus_defconfig, proven AnyKernel3 base on venus)
+  # Pinned kernel source commit (5.4.302, venus vendor tree, proven AnyKernel3 base on venus)
   KERNEL_SHA: c1957e488b3353d9b7d56d89f44148ae9ae6bd39
-  # Same toolchain as the working venus-kernel-finasu CI (ZyCromerZ Clang 14.0.6)
-  CLANG_URL: https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20261022-release/Clang-14.0.6-20261022.tar.gz
+  # AOSP Clang r383902b1 = 11.0.2, the exact toolchain the stock 5.4.147-qgki kernel was built with
+  # (LTO_CLANG + CFI_CLANG + SHADOW_CALL_STACK + ARM64_PTR_AUTH in the stock config need it)
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902b1.tar.gz
+  # KernelSU submodule commit (only materialised so drivers/Kconfig can parse; CONFIG_KSU stays off)
+  FINASU_SHA: 708bf72d7864dbcb3c20ff79f09b756e5ce587eb
 
 jobs:
   build:
@@ -49,7 +52,7 @@ jobs:
           echo "kernel HEAD: $(git -C kernel rev-parse HEAD)"
           echo "KERNEL_HEAD=$(git -C kernel rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
-      - name: Apply Droidspaces patches (kABI 001/002 + defconfig 003)
+      - name: Apply Droidspaces kABI patches + install stock-based defconfig
         run: |
           cd kernel
           for p in ../ci/patches/*.patch; do
@@ -57,17 +60,18 @@ jobs:
             git apply --check -p1 "$p" || { echo "::error::git apply --check failed: $p"; exit 1; }
             git apply -p1 "$p"
           done
+          cp ../ci/configs/venus_miui14_droidspaces_defconfig arch/arm64/configs/venus_droidspaces_defconfig
           git --no-pager diff --stat
           git diff > ../kernel-changes.diff
 
-      # The tree's drivers/Kconfig sources drivers/kernelsu/Kconfig, and drivers/kernelsu is a
-      # symlink to ../KernelSU/kernel (a git submodule). CONFIG_KSU stays "not set", so nothing
-      # from FinaSU is compiled - the directory only has to exist for Kconfig to parse.
+      # The tree's drivers/Kconfig sources drivers/kernelsu/Kconfig and drivers/kernelsu is a
+      # symlink to ../KernelSU/kernel (git submodule). CONFIG_KSU stays unset, nothing from
+      # FinaSU is compiled - the directory only has to exist for Kconfig to parse.
       - name: Provide KernelSU/ dir (submodule) for Kconfig, KSU stays disabled
         run: |
           git init kernel/KernelSU
           git -C kernel/KernelSU remote add origin https://github.com/LyraVoid/FinaSU.git
-          git -C kernel/KernelSU fetch --depth 1 origin 708bf72d7864dbcb3c20ff79f09b756e5ce587eb
+          git -C kernel/KernelSU fetch --depth 1 origin "$FINASU_SHA"
           git -C kernel/KernelSU checkout FETCH_HEAD
           ls kernel/KernelSU/kernel/Kconfig
 
@@ -76,61 +80,29 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential flex bison libssl-dev libelf-dev bc zip unzip \
             python3 cpio rsync device-tree-compiler git curl wget xz-utils liblz4-dev zlib1g-dev \
-            libncurses-dev libxml2-dev
-          # ZyCromerZ clang's ld.lld is linked against the old libxml2.so.2 soname; Ubuntu 24.04
-          # runners ship libxml2.so.16 only, so provide a compatibility symlink.
-          if ! ldconfig -p | grep -q "libxml2.so.2"; then
-            for pkg in libxml2 libxml2-2 libxml2-16 libxml2t64; do
-              sudo apt-get install -y -qq "$pkg" 2>/dev/null && break || true
-            done
-            sudo ldconfig || true
-          fi
-          if ! ldconfig -p | grep -q "libxml2.so.2"; then
-            LIB=$(ldconfig -p | grep -E "libxml2\.so" | awk '{print $NF}' | head -1)
-            echo "libxml2 fallback symlink: $LIB -> libxml2.so.2"
-            [ -n "$LIB" ] || { echo "::error::libxml2 not available"; exit 1; }
-            sudo ln -sf "$(readlink -f "$LIB")" /usr/lib/x86_64-linux-gnu/libxml2.so.2
-            sudo ldconfig || true
-          fi
-          ldconfig -p | grep libxml2
+            libncurses-dev
 
-      - name: Download Clang 14.0.6 (ZyCromerZ)
+      - name: Download AOSP Clang 11.0.2 (r383902b1)
         run: |
-          mkdir -p "$HOME/toolchain" && cd "$HOME/toolchain"
+          mkdir -p "$HOME/toolchain/aosp" && cd "$HOME/toolchain"
           curl -sSL --retry 5 --retry-delay 5 -o clang.tar.gz "$CLANG_URL"
-          tar -xzf clang.tar.gz && rm -f clang.tar.gz
-          CLANG_BIN=$(find "$HOME/toolchain" -maxdepth 4 -name clang \( -type f -o -type l \) | head -1)
-          [ -n "$CLANG_BIN" ] || { echo "::error::clang binary not found in tarball"; find "$HOME/toolchain" -maxdepth 3 | head -30; exit 1; }
-          TCDIR=$(dirname "$CLANG_BIN")
+          tar -xzf clang.tar.gz -C "$HOME/toolchain/aosp"
+          rm -f clang.tar.gz
+          TCDIR="$HOME/toolchain/aosp/bin"
+          [ -x "$TCDIR/clang" ] || { echo "::error::clang not found"; ls -la "$HOME/toolchain/aosp" | head; exit 1; }
           echo "TCBIN=$TCDIR" >> "$GITHUB_ENV"
           "$TCDIR/clang" --version
-          "$TCDIR/ld.lld" --version || { echo "::error::ld.lld cannot run (libxml2?)"; ldd "$TCDIR/ld.lld" || true; exit 1; }
+          "$TCDIR/ld.lld" --version
 
-      - name: Configure and run config gate
+      - name: Configure (stock MIUI 14 config + Droidspaces) and run config gate
         run: |
           cd kernel
           export PATH="$TCBIN:$PATH" ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1
-          make -j"$(nproc)" O=out venus_defconfig
+          make -j"$(nproc)" O=out venus_droidspaces_defconfig
           make -j"$(nproc)" O=out olddefconfig
-
-          echo "=== Droidspaces / kABI config state ==="
-          grep -E "^CONFIG_(SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|USER_NS|UTS_NS|NET_NS|DEVTMPFS|NETFILTER_XT_MATCH_ADDRTYPE|IP6_NF_NAT|IP6_NF_TARGET_MASQUERADE|MACVLAN|NETFILTER_XT_TARGET_LOG|NETFILTER_XT_MATCH_RECENT|IP_SET|IP_SET_HASH_IP|IP_SET_HASH_NET|NETFILTER_XT_SET|TMPFS_POSIX_ACL|TMPFS_XATTR|CFS_BANDWIDTH|CGROUP_PIDS|CGROUP_DEVICE|KSU|KSU_SUSFS|MODVERSIONS|MODULE_UNLOAD|PREEMPT|SMP|LOCALVERSION)=" out/.config || true
-
-          fail=0
-          for sym in SYSVIPC POSIX_MQUEUE IPC_NS PID_NS USER_NS UTS_NS NET_NS DEVTMPFS \
-                     NETFILTER_XT_MATCH_ADDRTYPE IP6_NF_NAT IP6_NF_TARGET_MASQUERADE MACVLAN \
-                     NETFILTER_XT_TARGET_LOG NETFILTER_XT_MATCH_RECENT IP_SET IP_SET_HASH_IP \
-                     IP_SET_HASH_NET NETFILTER_XT_SET TMPFS_POSIX_ACL TMPFS_XATTR \
-                     MODVERSIONS MODULE_UNLOAD PREEMPT SMP; do
-            grep -qx "CONFIG_${sym}=y" out/.config || { echo "::error::CONFIG_${sym} is not =y"; fail=1; }
-          done
-          for sym in CFS_BANDWIDTH CGROUP_PIDS CGROUP_DEVICE KSU KSU_SUSFS; do
-            if grep -qx "CONFIG_${sym}=y" out/.config; then echo "::error::CONFIG_${sym} must stay disabled (kABI break / Magisk conflict)"; fail=1; fi
-          done
-          [ "$fail" -eq 0 ] || exit 1
-          echo "config gate: PASS"
+          python3 ../ci/scripts/configgate.py ../ci/configs/venus_miui14_droidspaces_defconfig out/.config ../configgate-report.txt
           cp out/.config ../out.config
-          diff -u arch/arm64/configs/venus_defconfig out/.config > ../config-resolved.diff || true
+          diff -u arch/arm64/configs/venus_droidspaces_defconfig out/.config > ../config-resolved.diff || true
 
       - name: Build kernel (modules + Image + Image.gz + dtbs)
         run: |
@@ -180,11 +152,10 @@ jobs:
           mkdir -p dist
           cp -v kernel/out/arch/arm64/boot/Image dist/Image 2>/dev/null || true
           cp -v kernel/out/arch/arm64/boot/Image.gz dist/Image.gz 2>/dev/null || true
-          cp -v kernel/out/arch/arm64/boot/dtbo.img dist/dtbo.img 2>/dev/null || true
           cp -v kernel/out/.config dist/kernel.config 2>/dev/null || true
           cp -v kernel/out/Module.symvers dist/Module.symvers 2>/dev/null || true
           cp -v kernel/out/System.map dist/System.map 2>/dev/null || true
-          cp -v crcgate-report.txt kernel-changes.diff config-resolved.diff dist/ 2>/dev/null || true
+          cp -v crcgate-report.txt configgate-report.txt kernel-changes.diff config-resolved.diff dist/ 2>/dev/null || true
           (cd dist && sha256sum * > SHA256SUMS.txt 2>/dev/null || true)
           ls -la dist
 
